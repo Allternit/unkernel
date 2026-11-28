@@ -1,0 +1,249 @@
+# Allternit: build the box kernel (unkernel.wasm) and the default Alpine
+# image at a pinned commit, and attach the licence files. Plan step 61,
+# CONTRACT-colibri-unkernel section 8.
+#
+# Manual only (workflow_dispatch): no schedule, no push trigger. It uploads
+# nothing but the run's own workflow artifact. The bucket upload
+# (boximg.allternit.com) waits for Eoj's go-ahead: see the commented-out step
+# at the end.
+#
+# It uses upstream's own commands (.github/workflows/release.yml and
+# guest/README.md at the pin):
+#   kernel/build.sh toolchain | kernel | smp | datadisk | base   the kernel file
+#   guest/build.sh distro allternit-alpine ; guest/build.sh index  the image
+# The image is guest/distro/alpine plus the contract's package list. Its
+# build script lives in allternit/guest-distro/allternit-alpine/ (not under
+# guest/distro/, so upstream's release.yml on this fork does not try to
+# build it) and is copied into the pinned checkout here.
+name: Allternit release
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit to build (the pin, CONTRACT section 8.4)
+        type: string
+        default: 3b71fa5637821e8db851a5cd63a7899c9eefe0c3
+      image_date:
+        description: yyyymmdd in the image file name (empty = today, UTC)
+        type: string
+        default: ""
+      expect_kernel_bytes:
+        description: Fail if the kernel is not this many bytes (the pin's npm build is 11328192; empty = skip)
+        type: string
+        default: "11328192"
+      offer_contact:
+        description: Contact for the written offer in SOURCE.md (empty = a placeholder; set it before publishing)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: allternit-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build the kernel and the Alpine image
+    runs-on: ${{ vars.RELEASE_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 300
+    env:
+      KW_RELEASE: "1"
+      COMMIT: ${{ inputs.commit }}
+    steps:
+      - name: Check the inputs
+        env:
+          IMAGE_DATE: ${{ inputs.image_date }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-digit hash"; exit 1; }
+          [ -z "$IMAGE_DATE" ] || [[ "$IMAGE_DATE" =~ ^[0-9]{8}$ ]] || { echo "::error::image_date must be yyyymmdd"; exit 1; }
+
+      # Our files (the distro script, the SOURCE.md template): this workflow's ref.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ours
+          persist-credentials: false
+
+      # The pinned commit to build (the fork keeps upstream's history).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          path: src
+          persist-credentials: false
+
+      - name: Add the Allternit distro to the pinned tree
+        working-directory: src
+        run: |
+          [ -x guest/distro/alpine/build.sh ] || { echo "::error::no guest/distro/alpine at $COMMIT"; exit 1; }
+          cp -R ../ours/allternit/guest-distro/allternit-alpine guest/distro/allternit-alpine
+          guest/build.sh list
+
+      # Same setup as upstream's release.yml.
+      - name: Install clang 22 and host tools
+        run: |
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
+            sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          package-manager-cache: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: src/package.json
+
+      - name: Check prerequisites
+        working-directory: src
+        run: ./setup.sh --check
+
+      - name: Cache keys
+        id: keys
+        working-directory: src
+        run: |
+          {
+            echo "llvm=$(sed -n 's/^LLVM_COMMIT=//p' kernel/build.sh)"
+            echo "clang=$(clang --version | head -1 | sha256sum | cut -c1-16)"
+          } >> "$GITHUB_OUTPUT"
+
+      # The patched wasm-ld takes about an hour on a 2-core runner; it is kept in the cache.
+      - name: Restore toolchain
+        id: toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            src/vendor/build/lld22/bin/lld
+            src/vendor/toolchain/bin
+          key: toolchain-${{ runner.os }}-${{ steps.keys.outputs.llvm }}-${{ hashFiles('src/kernel/patches/llvm/**') }}
+      - name: Build the patched wasm-ld
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        working-directory: src
+        run: kernel/build.sh toolchain
+      - name: Save toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            src/vendor/build/lld22/bin/lld
+            src/vendor/toolchain/bin
+          key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+      - name: Build kwemu
+        working-directory: src
+        run: |
+          zig build -Dkwemu-jit=true -Dcpu=baseline
+          zig build -Dkwemu-jit=true -Dkwemu-atomics=true -Dcpu=baseline --prefix vendor/build/kwemu-smp
+
+      - name: Build the kernels
+        working-directory: src
+        env:
+          KWEMU: ${{ github.workspace }}/src/zig-out/lib/libkwemu.a
+          KWEMU_SMP: ${{ github.workspace }}/src/vendor/build/kwemu-smp/lib/libkwemu.a
+        run: |
+          kernel/build.sh kernel
+          kernel/build.sh smp
+
+      - name: Install npm dependencies
+        working-directory: src
+        run: pnpm install --frozen-lockfile
+
+      # The kernel file: the base bundle, with the SMP patch (as upstream's release does).
+      - name: Build the data disk template and the base bundle
+        working-directory: src
+        env:
+          KW_SMP: "1"
+        run: |
+          kernel/build.sh datadisk
+          kernel/build.sh base
+          ls -l vendor/build/bundle/unkernel.wasm
+          sha256sum vendor/build/bundle/unkernel.wasm
+
+      - name: Check the kernel size
+        working-directory: src
+        env:
+          EXPECT: ${{ inputs.expect_kernel_bytes }}
+        run: |
+          got=$(stat -c %s vendor/build/bundle/unkernel.wasm)
+          echo "kernel: $got bytes"
+          if [ -n "$EXPECT" ] && [ "$got" != "$EXPECT" ]; then
+            echo "::error::the kernel is $got bytes, expected $EXPECT (the pin's npm build). Do not publish; compare and boot-check first."
+            exit 1
+          fi
+
+      # guest/README.md: guest/build.sh distro NAME, then the index.
+      - name: Build the Alpine image
+        working-directory: src
+        env:
+          KW_DISTRO_FORMATS: erofs
+        run: |
+          guest/build.sh distro allternit-alpine 2>&1 | tee distro.log
+          guest/build.sh index
+          ls -l vendor/build/distro
+          cat vendor/build/distro/distros.json
+
+      - name: Boot the image and check the tools
+        working-directory: src
+        run: |
+          # shellcheck disable=SC2016  # the guest script is single-quoted on purpose
+          node guest/tools/vm-run.ts vendor/build/bundle/unkernel.wasm vendor/build/distro/alpine.erofs \
+            --mem 1024 --timeout 600 '
+            set -e
+            for c in bash python3 node npm git curl make gcc g++ ssh; do command -v $c; done
+            python3 --version; node --version; git --version; gcc --version | head -1
+            bash --version | head -1
+            ! grep -q "^http://" /etc/apk/repositories
+            [ -s /etc/ssl/certs/ca-certificates.crt ]' | tee boot.log
+
+      - name: Assemble the release files
+        working-directory: src
+        env:
+          IMAGE_DATE_IN: ${{ inputs.image_date }}
+          OFFER_CONTACT: ${{ inputs.offer_contact }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          IMAGE_DATE="${IMAGE_DATE_IN:-$(date -u +%Y%m%d)}" \
+            node ../ours/allternit/assemble-release.mjs "$GITHUB_WORKSPACE/release"
+          ls -l "$GITHUB_WORKSPACE/release"
+          (cd "$GITHUB_WORKSPACE/release" && sha256sum --check SHA256SUMS)
+
+      # The workflow artifact is the only place the files go.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: allternit-release
+          path: release/
+          if-no-files-found: error
+
+      # NOT ENABLED. The upload to the public bucket (boximg.allternit.com, path
+      # v1/) waits for Eoj's go-ahead (CONTRACT section 8 and decision 6: the
+      # notice text and the source offer are reviewed first). To enable it, a
+      # human adds the R2 credentials as repository secrets, reviews the artifact
+      # of a run, and uncomments this step. Files are immutable by name: never
+      # overwrite one, upload the new names, then manifest.json last.
+      #
+      # - name: Upload to R2 (disabled until Eoj approves)
+      #   env:
+      #     AWS_ACCESS_KEY_ID: ${{ secrets.BOXIMG_R2_ACCESS_KEY_ID }}
+      #     AWS_SECRET_ACCESS_KEY: ${{ secrets.BOXIMG_R2_SECRET_ACCESS_KEY }}
+      #     R2_ENDPOINT: ${{ secrets.BOXIMG_R2_ENDPOINT }}
+      #   run: |
+      #     cd release
+      #     for f in $(ls | grep -v '^manifest.json$'); do
+      #       aws s3 cp "$f" "s3://boximg/v1/$f" --endpoint-url "$R2_ENDPOINT"
+      #     done
+      #     aws s3 cp manifest.json s3://boximg/v1/manifest.json --endpoint-url "$R2_ENDPOINT"
